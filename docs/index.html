@@ -870,7 +870,7 @@ function renderSyncBar(){
   bar.className='syncbar '+(has?(syncCfg.lastInfo?'on':'idle'):'off');
   bar.innerHTML=`<div class="sync-left"><span class="dot"></span><div class="sync-txt">
       <b>${has?'云端数据已连接':'未连接云端数据'}</b>
-      <span>${has? '云端 JSON（GitHub Pages）'+(syncCfg.lastAt?' · 最近同步 '+esc(syncCfg.lastAt):' · 尚未同步')
+      <span>${has? '云端 JSON'+(syncCfg.lastAt?' · 最近同步 '+esc(syncCfg.lastAt):' · 尚未同步')
                   : '启动同步服务后，打开页面即自动拉取最新数据；也可继续手动导入'}</span>
     </div></div><div class="sync-right">
       ${syncCfg.lastInfo?`<span class="sync-meta">${esc(syncCfg.lastInfo)}</span>`:''}
