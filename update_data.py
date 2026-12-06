@@ -1,34 +1,30 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-云端每日任务（GitHub Actions 里跑，无需你自己的电脑）。
+云端每日任务 v3（GitHub Actions 里跑，无需你自己的电脑）。
 
 做的事：
-  1. 读仓库里的 raw_pool.json（逐日涨停池全板数累积，含 1/2 板，用于反推首板）
-     首次不存在时，用 手机版数据.json 里的历史事件反推一份初始池
-  2. 抓最近 LOOKBACK_DAYS 个自然日里所有能取到的涨停池
-     —— 全部板数都留着，幂等合并；周末、节假日、漏跑一天都能自动补回来
-  3. 按「同日 + 同板数」重建同梯队名单，按「同股票最近一次 1 板」反推首板
-  4. 输出 手机版数据.json（只含 ≥ MIN_BOARDS 板）+ 更新 raw_pool.json
-  5. 任何一步失败都保留上一份好数据，绝不清空
+  1. 历史基线以 docs/index.html 内嵌的 MOBILE.data 为唯一真相
+     —— 那是你在 PC 上用日线数据生成网页时嵌进去的原始快照，没被云端污染过
+  2. 每次运行只抓最近几个工作日，且**只追加「基线日期上界之后」的新交易日**
+     —— 不再把 8 个历史交易日的官方涨停池混进日线基线（v2 的 3002 条就是这么来的）
+  3. 同一「股票 + 日期」只保留一条记录（取最高板数），杜绝两套口径并存
+  4. 保留全部板数在 raw_pool.json（含 1/2 板）用于反推首板；按同日同板数重建同梯队
+  5. 交易日校验（v2 成果）：只请求工作日、按 data.qdate 归一、内容指纹防回退、
+     收盘定版前不抓当天、全部日期用北京时间
+  6. 任何一步失败都保留上一份好数据，绝不清空
 
-【v2 修复：伪交易日】
-  东方财富接口对「非交易日 / 盘前」的日期参数会静默返回上一交易日的数据。
-  旧版按「请求日期」给记录打标，于是周末被复制出一批假记录
-  （例如 12-05 周六、12-06 周日各复制 12-04 的三板梯队 → 凭空多 6 条，
-   日期上界变成周日）。v2 四道防线：
-    · 候选日只保留工作日；「今天」在北京时间 15:10 前不抓（防盘前回退）
-    · 直连 push2ex，读 data.qdate，用接口返回的真实交易日归一日期
-    · 内容指纹：某天返回的池与更早日期完全相同 → 判为回退副本，丢弃
-    · 读入 raw_pool.json 后清洗所有非工作日记录（一次性修复已有污染），
-      build() 再挡一道
-  另：全部日期计算改用北京时间（UTC+8），不再用 Actions 的 UTC 日期。
+【v3 自动重置】
+  第一次换上本脚本时检测到 meta.data_epoch 不是 'v3-baseline'，会自动：
+    从 docs/index.html 内嵌基线恢复 → 清掉 v2 混入的 58 条 → 只保留之后的新交易日
+  之后每次运行都是增量，不会再凭空增加历史记录。
+  --reset 可随时手动重来一次。
 
 用法：
-    python update_data.py
-    python update_data.py --lookback 12 --min-boards 3
-    python update_data.py --clean-only     # 不联网，只清洗已有污染并重建
-    python update_data.py --dry-run        # 不写文件，只打印将要生成什么
+    python update_data.py                     # 常规增量
+    python update_data.py --reset             # 强制从内嵌基线重置
+    python update_data.py --dry-run           # 不写文件，只打印
+    python update_data.py --clean-only        # 不联网，只清洗/重建
 
 优先直连东方财富（纯标准库）；akshare 仅作兜底，装不上也能跑。
 """
@@ -36,6 +32,7 @@
 import argparse
 import datetime
 import json
+import re
 import sys
 import urllib.parse
 import urllib.request
@@ -50,8 +47,10 @@ except Exception:
 ROOT = Path(__file__).resolve().parent   # update_data.py 放在仓库根目录
 SITE = ROOT / 'docs'                    # GitHub Pages 可直接部署 /docs
 OUT_JSON = SITE / '手机版数据.json'
+INDEX_HTML = SITE / 'index.html'
 RAW_POOL = ROOT / 'raw_pool.json'
 
+EPOCH = 'v3-baseline'
 CST = datetime.timezone(datetime.timedelta(hours=8))
 EM_UT = '7eea3edcaed734bea9cbfc24409ed989'
 EM_URL = 'https://push2ex.eastmoney.com/getTopicZTPool'
@@ -68,10 +67,6 @@ def now_cst():
 def is_workday(d):
     """A 股周末从不开市；法定节假日由接口的 qdate / 空返回兜住。"""
     return d.weekday() < 5
-
-
-def iso(d):
-    return d.isoformat()
 
 
 def load_json(p, default):
@@ -102,14 +97,58 @@ def norm_date(v):
     return s[:10]
 
 
+# ---------------------------------------------------------------- 基线
+
+def extract_baseline():
+    """从 docs/index.html 里取内嵌的 MOBILE.data.stocks（生成网页时的原始快照）。
+
+    build_cloud.py 用 jsafe() 内联 JSON，把 < > & 转义成 \\uXXXX，json.loads 能直接还原。
+    演示数据预览件（MOBILE.demo=true / 记录过少）一律不采信，避免把假数据当基线。
+    """
+    if not INDEX_HTML.exists():
+        return None, 'docs/index.html 不存在'
+    try:
+        s = INDEX_HTML.read_text(encoding='utf-8')
+        m = re.search(r'const\s+MOBILE\s*=\s*(\{.*?\});\s*\n', s, re.S)
+        if not m:
+            return None, '未找到 const MOBILE'
+        obj = json.loads(m.group(1))
+        if obj.get('demo'):
+            return None, '内嵌的是演示数据，不能当基线'
+        stocks = (obj.get('data') or {}).get('stocks') or []
+        dates = [e.get('date') for st in stocks for e in (st.get('events') or []) if e.get('date')]
+        if len(stocks) < 100 or not dates:
+            return None, '内嵌基线记录过少（%d 只），可能还是预览件' % len(stocks)
+        return {'stocks': stocks, 'date_to': max(dates), 'records': len(dates)}, None
+    except Exception as e:
+        return None, '解析内嵌基线失败：%s' % str(e)[:80]
+
+
+def seed_raw_from_payload(payload):
+    """把产物里的事件反推成全板数池，firstBoard 原样保留。"""
+    out = []
+    for s in payload.get('stocks', []):
+        code = clean_code(s.get('code'))
+        name = str(s.get('name') or '').strip()
+        if not code or not name:
+            continue
+        for e in (s.get('events') or []):
+            try:
+                b = int(e.get('boards') or 0)
+            except Exception:
+                continue
+            d = norm_date(e.get('date'))
+            if b < 1 or not d:
+                continue
+            fb = str(e.get('firstBoard') or e.get('first') or '').strip()
+            out.append({'code': code, 'name': name, 'boards': b, 'date': d, 'first': fb})
+    return out
+
+
 # ---------------------------------------------------------------- 抓取
 
 def fetch_eastmoney_day(ds):
-    """直连东财涨停池。返回 (记录列表, 接口确认的真实交易日)。
-
-    data.qdate 是接口返回的实际交易日；若请求日是非交易日，接口会回退到
-    上一交易日，qdate 让我们把记录归到正确的那一天，而不是造一个伪交易日。
-    """
+    """直连东财涨停池，返回 (记录列表, 接口确认的真实交易日 data.qdate)。"""
     rows, qdate, page = [], '', 0
     while page < 10:
         q = urllib.parse.urlencode({
@@ -118,7 +157,7 @@ def fetch_eastmoney_day(ds):
         })
         req = urllib.request.Request(
             EM_URL + '?' + q,
-            headers={'User-Agent': 'Mozilla/5.0 (Lianban/2.0)',
+            headers={'User-Agent': 'Mozilla/5.0 (Lianban/3.0)',
                      'Referer': 'https://quote.eastmoney.com/'})
         with urllib.request.urlopen(req, timeout=12) as r:
             j = json.loads(r.read().decode('utf-8', 'replace'))
@@ -146,7 +185,7 @@ def fetch_eastmoney_day(ds):
     else:
         real = '%s-%s-%s' % (ds[:4], ds[4:6], ds[6:])
     if not is_workday(datetime.date.fromisoformat(real)):
-        return [], real          # qdate 也不靠谱时，宁可丢掉
+        return [], real
     for r in rows:
         r['date'] = real
     return rows, real
@@ -161,7 +200,7 @@ def col(df, *keys):
 
 
 def fetch_akshare_day(ds):
-    """兜底：直连全失败时才用 akshare。日期只接受已通过工作日校验的请求日。"""
+    """兜底：直连全失败时才用 akshare。"""
     try:
         import akshare as ak
     except ImportError:
@@ -188,8 +227,8 @@ def fetch_akshare_day(ds):
     return out, real
 
 
-def fetch_all(days):
-    """按北京时间挑候选日，直连优先、akshare 兜底；再做内容指纹去重。"""
+def fetch_all(days, only_after=''):
+    """按北京时间挑候选日，直连优先、akshare 兜底；只保留 only_after 之后的新交易日。"""
     today = now_cst().date()
     hhmm = now_cst().hour * 100 + now_cst().minute
     out, got, notes, seen_fp = [], [], [], {}
@@ -198,9 +237,8 @@ def fetch_all(days):
         d = today - datetime.timedelta(days=k)
         if not is_workday(d):
             continue
-        # 「今天」在收盘定版前不抓：东财盘前会静默回退到上一交易日
         if d == today and hhmm < 1510:
-            notes.append('%s 盘前跳过' % d)
+            notes.append('%s 收盘定版前跳过' % d)
             continue
         ds = d.strftime('%Y%m%d')
         rows, real = [], ''
@@ -215,10 +253,11 @@ def fetch_all(days):
                 notes.append('%s 兜底失败: %s' % (ds, str(e)[:55]))
         if not rows or not real:
             continue
-        # 内容指纹：与更早某天完全相同的池 → 接口回退副本，丢弃
+        # ★ 核心：只接受基线日期上界之后的新交易日，绝不回填历史
+        if only_after and real <= only_after:
+            notes.append('%s ≤ 基线 %s，属历史区间，跳过（防止两套口径混用）' % (real, only_after))
+            continue
         fp = frozenset((r['code'], r['boards']) for r in rows)
-        # 仅当「内容完全相同且归档到不同真实交易日」才判为接口回退副本。
-        # real 相同的情况交给后面按 (code,date,boards) 去重，避免误伤真实数据。
         if fp in seen_fp and seen_fp[fp] != real:
             notes.append('%s 的池与 %s 完全相同，判为回退副本跳过' % (real, seen_fp[fp]))
             continue
@@ -226,7 +265,9 @@ def fetch_all(days):
         out.extend(rows)
         got.append('%s(%d)' % (real, len(rows)))
 
-    msg = ('抓取交易日：' + ', '.join(got)) if got else '本次未取到新数据'
+    msg = ('新增交易日：' + ', '.join(got)) if got else '暂无新交易日数据'
+    if only_after:
+        msg += '（只接受 > %s）' % only_after
     if notes:
         msg += '；跳过 ' + '; '.join(notes[:4])
     return out, msg
@@ -235,7 +276,7 @@ def fetch_all(days):
 # ---------------------------------------------------------------- 清洗 / 构建
 
 def clean_raw(raw):
-    """剔除落在周末的记录（一次性修复旧版造成的伪交易日），并校验日期格式。"""
+    """剔除落在周末的记录，并校验日期格式。"""
     good, bad = [], 0
     for r in raw:
         d = str(r.get('date') or '')[:10]
@@ -251,36 +292,34 @@ def clean_raw(raw):
     return good, bad
 
 
-def seed_raw_from_payload(payload):
-    """首次运行：把已有产物里的事件反推成全板数池，firstBoard 原样保留。"""
-    out = []
-    for s in payload.get('stocks', []):
-        code = clean_code(s.get('code'))
-        name = str(s.get('name') or '').strip()
-        if not code or not name:
-            continue
-        for e in (s.get('events') or []):
-            try:
-                b = int(e.get('boards') or 0)
-            except Exception:
-                continue
-            d = norm_date(e.get('date'))
-            if b < 1 or not d:
-                continue
-            fb = str(e.get('firstBoard') or e.get('first') or '').strip()
-            out.append({'code': code, 'name': name, 'boards': b, 'date': d, 'first': fb})
-    return out
-
-
-def build(raw, min_boards, old_payload):
+def build(raw, min_boards, baseline_to='', force_one_per_day=False):
     """全板数池 → 工具要的 {stocks:[...]}；首板 / 同梯队在这里算。"""
-    raw, _ = clean_raw(raw)      # 最后一道防线
+    raw, _ = clean_raw(raw)
+
+    # 去重：同 (code,date,boards) 一条
     dedup = {}
     for r in raw:
         k = (r['code'], r['date'], r['boards'])
         if k not in dedup or (r.get('first') and not dedup[k].get('first')):
             dedup[k] = r
     recs = list(dedup.values())
+
+    # ★ 一只股票一天只能有一个连板高度：同 (code,date) 取最高板数，合并 first。
+    #   约束只作用于【基线之后的新交易日】；基线区间原样保留，
+    #   避免把日线历史里已有的同股同日记录意外合并掉（条数不该在重置时变）。
+    if force_one_per_day or baseline_to:
+        keep, newer = [], []
+        for r in recs:
+            (keep if (baseline_to and r['date'] <= baseline_to and not force_one_per_day)
+             else newer).append(r)
+        one = {}
+        for r in newer:
+            k = (r['code'], r['date'])
+            if k not in one or r['boards'] > one[k]['boards']:
+                one[k] = dict(r)
+            elif r.get('first') and not one[k].get('first'):
+                one[k]['first'] = r['first']
+        recs = keep + list(one.values())
 
     first_by_code = defaultdict(list)
     for r in recs:
@@ -306,7 +345,7 @@ def build(raw, min_boards, old_payload):
         if not fb:
             cands = [d for d in first_by_code.get(r['code'], []) if d <= r['date']]
             if cands:
-                fb = cands[-1][5:]          # YYYY-MM-DD → MM-DD
+                fb = cands[-1][5:]
         peers = []
         for c in groups.get((r['date'], r['boards']), []):
             if c != r['code']:
@@ -333,52 +372,79 @@ def build(raw, min_boards, old_payload):
         'date_from': all_dates[0] if all_dates else '',
         'date_to': all_dates[-1] if all_dates else '',
         'min_boards': min_boards,
+        'baseline_to': baseline_to,
         'demo_mode': False,
-        'data_epoch': 'v2-clean-2026-12-06',
-        'source': '东方财富涨停池 + 历史基线（云端每日自动合并，已过滤非交易日）',
+        'data_epoch': EPOCH,
+        'source': '内嵌日线基线 + 东方财富新交易日增量（不回填历史，同股同日唯一）',
         'hint': '由 GitHub Actions 每日自动更新；手机下拉刷新即可拉取',
     }
     return {'stocks': stocks, 'meta': meta}
 
 
 def main():
-    ap = argparse.ArgumentParser(description='云端每日更新手机版数据')
-    ap.add_argument('--lookback', type=int, default=12, help='回溯自然日数，默认 12')
+    ap = argparse.ArgumentParser(description='云端每日更新手机版数据 v3')
+    ap.add_argument('--lookback', type=int, default=6, help='回溯自然日数，默认 6')
     ap.add_argument('--min-boards', type=int, default=3, help='输出最低板数，默认 3')
-    ap.add_argument('--clean-only', action='store_true', help='不联网，只清洗已有污染并重建')
+    ap.add_argument('--reset', action='store_true', help='强制从 docs/index.html 内嵌基线重置')
+    ap.add_argument('--clean-only', action='store_true', help='不联网，只清洗/重建')
     ap.add_argument('--dry-run', action='store_true')
     a = ap.parse_args()
 
     line('=' * 64)
-    line('  云端每日更新 · 手机版数据.json  [v2 交易日校验]')
+    line('  云端每日更新 · 手机版数据.json  [v3 基线增量]')
     line('=' * 64)
     line('  当前北京时间：' + now_cst().strftime('%Y-%m-%d %H:%M:%S %A'))
 
     payload = load_json(OUT_JSON, {'stocks': [], 'meta': {}})
     old_recs = sum(len(s.get('events') or []) for s in payload.get('stocks', []))
-    raw = load_json(RAW_POOL, None)
-    if not isinstance(raw, list) or not raw:
-        raw = seed_raw_from_payload(payload)
-        line('  初始池  : 从现有 手机版数据.json 反推 %d 条' % len(raw))
-    else:
-        line('  现有池  : raw_pool.json %d 条（含 1/2 板，用于反推首板）' % len(raw))
+    epoch = str(payload.get('meta', {}).get('data_epoch') or '')
 
-    # 一次性清洗旧版造成的伪交易日（周六/周日被复制出来的记录）
+    baseline, berr = extract_baseline()
+    if baseline:
+        line('  内嵌基线: docs/index.html → %d 条 / %d 只，截至 %s' %
+             (baseline['records'], len(baseline['stocks']), baseline['date_to']))
+    else:
+        line('  [警告] 无法读取内嵌基线：%s' % berr)
+        line('         将保持现有数据做增量，不会自动重置。')
+
+    raw = load_json(RAW_POOL, None)
+    baseline_to = baseline['date_to'] if baseline else str(payload.get('meta', {}).get('date_to') or '')
+    # 没有内嵌基线时，仍尽力把「同股同日多板数」的冲突记录合并掉
+    force_one_per_day = (baseline is None and epoch != EPOCH)
+    if force_one_per_day:
+        line('  [警告] docs/index.html 不是真实数据基线（%s）' % berr)
+        line('         本次改用「同股同日取最高板数」就地合并，可修掉口径冲突，')
+        line('         但无法精确恢复。请用 PC 上生成的真实 docs/index.html 覆盖仓库同名文件。')
+
+    # ★ 换上 v3 的第一次运行：自动从内嵌基线恢复，清掉 v2 混入的历史区间记录
+    need_reset = a.reset or (epoch != EPOCH and baseline is not None)
+    if need_reset:
+        kept_new = []
+        if isinstance(raw, list):
+            for r in raw:
+                d = str(r.get('date') or '')[:10]
+                if d and d > baseline_to and is_workday(datetime.date.fromisoformat(d)):
+                    kept_new.append(r)
+        raw = seed_raw_from_payload({'stocks': baseline['stocks']})
+        line('  [重置] 恢复内嵌基线 %d 条；保留基线之后的新交易日 %d 条' %
+             (len(raw), len(kept_new)))
+        raw.extend(kept_new)
+    elif not isinstance(raw, list) or not raw:
+        raw = seed_raw_from_payload(payload if payload.get('stocks') else
+                                    ({'stocks': baseline['stocks']} if baseline else {'stocks': []}))
+        line('  初始池  : 从产物反推 %d 条' % len(raw))
+    else:
+        line('  现有池  : raw_pool.json %d 条' % len(raw))
+
     raw, cleaned = clean_raw(raw)
     if cleaned:
-        line('  [清洗] 剔除 %d 条落在周末的伪交易日记录（接口回退副本）' % cleaned)
-    else:
-        line('  [清洗] 未发现非交易日记录')
+        line('  [清洗] 剔除 %d 条周末伪交易日记录' % cleaned)
 
     if a.clean_only:
-        line('  --clean-only：跳过联网抓取')
         fresh, msg = [], '（离线清洗）'
     else:
-        fresh, msg = fetch_all(a.lookback)
+        fresh, msg = fetch_all(a.lookback, only_after=baseline_to)
     line('  ' + msg)
-    if not fresh and not a.clean_only and not cleaned and OUT_JSON.exists():
-        line('  [提示] 本次没有新数据、也没有需要清洗的记录，保留上一份产物不变（不写盘）。')
-        return 0
 
     before = len(raw)
     seen = {(r['code'], r['date'], r['boards']) for r in raw}
@@ -394,12 +460,15 @@ def main():
         line('  [清洗] 合并后再剔除 %d 条非交易日记录' % dropped)
     line('  合并    : 新增 %d 条，池 %d → %d 条' % (added, before, len(raw)))
 
-    result = build(raw, a.min_boards, payload)
+    result = build(raw, a.min_boards, baseline_to, force_one_per_day)
     new_recs = result['meta']['records']
     line('  输出    : %d 条 / %d 只，%s ~ %s' %
          (new_recs, result['meta']['stocks'], result['meta']['date_from'], result['meta']['date_to']))
     line('  对比    : 上次 %d 条 → 本次 %d 条（%s%d）' %
          (old_recs, new_recs, '+' if new_recs >= old_recs else '', new_recs - old_recs))
+    if need_reset and baseline:
+        line('  基线对照: 内嵌 %d 条，本次 %d 条（差值应只来自新交易日）' %
+             (baseline['records'], new_recs))
 
     if new_recs == 0 and old_recs > 0:
         line('  [保护] 重建结果为 0 条但上次有数据 → 放弃写入，保留原文件。')
