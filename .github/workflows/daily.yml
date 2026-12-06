@@ -63,10 +63,11 @@ jobs:
           python -m py_compile update_data.py
           echo "[OK] 文件齐全、脚本语法正确"
 
-      - name: 安装依赖
+      # akshare 只是兜底：主流程直连东财，装不上也不影响运行。
+      - name: 安装依赖（可选兜底）
         run: |
           python -m pip install --upgrade pip
-          pip install akshare
+          pip install akshare || echo "[警告] akshare 安装失败，将使用直连模式"
 
       - name: 抓取并合并最新涨停池
         run: python update_data.py --lookback 12 --min-boards 3
