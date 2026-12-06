@@ -243,9 +243,11 @@ def main():
 
     fresh, msg = fetch_akshare(a.lookback)
     line('  ' + msg)
+    if not fresh and OUT_JSON.exists():
+        line('  [提示] 本次没有取到新数据，保留上一份产物不变（不写盘）。')
+        return 0
     if not fresh:
-        line('  [提示] 本次没有新数据，保留上一份产物不变（不会清空）。')
-        # 仍然重建一次，让 meta.generated_at 与口径保持一致
+        line('  [提示] 本次没有取到新数据，但仍会用现有池重建一次。')
     before = len(raw)
     seen = {(r['code'], r['date'], r['boards']) for r in raw}
     added = 0
