@@ -1,0 +1,80 @@
+name: 连板梯队 · 云端每日更新
+
+# 全部为 UTC。北京时间 = UTC + 8。
+# 01:35 → 09:35 盘中 / 03:35 → 11:35 午间 / 05:35 → 13:35 午后
+# 07:05 → 15:05 尾盘 / 08:35 → 16:35 收盘定版（最重要的一次）
+# 15:10 → 23:10 夜间兜底，补白天漏跑
+# 局限：GitHub Actions 高峰期会排队，可能延迟几分钟到几十分钟；周末不跑。
+on:
+  schedule:
+    - cron: '35 1 * * 1-5'
+    - cron: '35 3 * * 1-5'
+    - cron: '35 5 * * 1-5'
+    - cron: '5 7 * * 1-5'
+    - cron: '35 8 * * 1-5'
+    - cron: '10 15 * * 1-5'
+  workflow_dispatch: {}      # 允许在 GitHub 网页上手动点「Run workflow」立即跑一次
+  push:
+    paths:
+      - 'update_data.py'
+      - '.github/workflows/daily.yml'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: lianban-daily
+  cancel-in-progress: true
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: 检出仓库
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: 准备 Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: pip
+
+      - name: 安装依赖
+        run: |
+          python -m pip install --upgrade pip
+          pip install akshare
+
+      - name: 抓取并合并最新涨停池
+        run: python update_data.py --lookback 12 --min-boards 3
+
+      - name: 提交更新（有变化才提交）
+        run: |
+          git config user.name  "lianban-bot"
+          git config user.email "lianban-bot@users.noreply.github.com"
+          git add docs/手机版数据.json raw_pool.json
+          if git diff --cached --quiet; then
+            echo "本次无数据变化，跳过提交"
+          else
+            git commit -m "data: $(date -u +'%Y-%m-%d %H:%M') UTC 自动更新连板梯队"
+            git push
+          fi
+
+      - name: 输出本次结果摘要
+        if: always()
+        run: |
+          echo "### 本次更新结果" >> $GITHUB_STEP_SUMMARY
+          if [ -f docs/手机版数据.json ]; then
+            python - <<'PY' >> $GITHUB_STEP_SUMMARY
+          import json
+          v=json.load(open('docs/手机版数据.json',encoding='utf-8'))
+          m=v.get('meta',{})
+          print(f"- 记录 {m.get('records')} 条 / {m.get('stocks')} 只")
+          print(f"- 日期 {m.get('date_from')} ~ {m.get('date_to')}")
+          print(f"- 生成于 {m.get('generated_at')}")
+          PY
+          else
+            echo "未找到产物，请查看上方日志" >> $GITHUB_STEP_SUMMARY
+          fi
