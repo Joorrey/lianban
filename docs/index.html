@@ -268,6 +268,7 @@ footer{font-size:11px;line-height:1.7}
 #pullHint.show{transform:translateY(0)}
 @media (max-width:360px){.tbtn{font-size:11px;padding:0 9px}.kpi .val{font-size:19px}.tab{font-size:12px}}
 
+/* 独立版 UI 修正 v1 */
 </style>
 </head>
 <body>
@@ -279,19 +280,20 @@ footer{font-size:11px;line-height:1.7}
   <div class="toolbar">
     <button class="tbtn" data-act="import">导入 JSON / CSV</button>
     <button class="tbtn" data-act="export-json">导出数据 JSON</button>
-    <button class="tbtn" data-act="push-server">↑ 写回服务端</button>
     <button class="tbtn" data-act="export-csv">导出明细 CSV</button>
     <button class="tbtn" data-act="new-stock">+ 新增股票</button>
     <button class="tbtn" data-act="sync-settings">自动同步设置</button>
-    <button class="tbtn" data-act="mb-open">板数阈值</button>
-    <button class="tbtn" data-act="raw-open">当日涨停明细</button>
-    <button class="tbtn" data-act="reset">恢复示例数据</button>
+    <!-- 独立版（GitHub Pages 静态托管）没有本地服务端，以下按钮不可用，故隐藏 -->
+    <button class="tbtn" data-act="push-server" style="display:none">↑ 写回服务端</button>
+    <button class="tbtn" data-act="mb-open" style="display:none">板数阈值</button>
+    <button class="tbtn" data-act="raw-open" style="display:none">当日涨停明细</button>
+    <button class="tbtn" data-act="reset" style="display:none">恢复示例数据</button>
   </div>
   <div class="divider"></div>
   <div id="app"></div>
   <footer>
     安卓独立版：内置全量历史数据；每次打开 / 下拉刷新自动拉取云端最新 JSON，拉到后存到本机浏览器，离线也能看。<br>
-    <b>示例数据依据原型截图整理，部分股票代码为占位符，仅用于演示分析逻辑，不构成任何投资建议。</b>
+    <b>数据由日线涨停判定与云端涨停池增量合并而来，仅用于历史统计与复盘，不构成投资建议。</b>
   </footer>
 </div>
 <div id="modal" class="modal hidden"></div>
@@ -867,8 +869,8 @@ function renderSyncBar(){
   const has=!!syncCfg.url;
   bar.className='syncbar '+(has?(syncCfg.lastInfo?'on':'idle'):'off');
   bar.innerHTML=`<div class="sync-left"><span class="dot"></span><div class="sync-txt">
-      <b>${has?'自动同步已连接':'未连接同步服务'}</b>
-      <span>${has? esc(syncCfg.url)+(syncCfg.lastAt?' · 最近同步 '+esc(syncCfg.lastAt):' · 尚未同步')
+      <b>${has?'云端数据已连接':'未连接云端数据'}</b>
+      <span>${has? '云端 JSON（GitHub Pages）'+(syncCfg.lastAt?' · 最近同步 '+esc(syncCfg.lastAt):' · 尚未同步')
                   : '启动同步服务后，打开页面即自动拉取最新数据；也可继续手动导入'}</span>
     </div></div><div class="sync-right">
       ${syncCfg.lastInfo?`<span class="sync-meta">${esc(syncCfg.lastInfo)}</span>`:''}
@@ -890,7 +892,7 @@ async function fetchSync(silent,manual){
     if(!r.ok) throw new Error('HTTP '+r.status);
     let v=await r.json();
     if(!v||!Array.isArray(v.stocks)) throw new Error('返回格式不是 {stocks:[...]}');
-    // 连上了但服务端没数据：先让本地服务按「当前 config.json」立刻抓一次，不用重启窗口
+    // 云端数据为空时不做本地补抓（静态托管没有服务端接口）
     const root=String(syncCfg.url).trim().replace(/\/+$/,'');
     if(!v.stocks.length && /^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/i.test(root)){
       try{
@@ -901,9 +903,9 @@ async function fetchSync(silent,manual){
     }
     if(!v.stocks.length){
       const hint=(v.meta&&v.meta.hint)||'服务端还没有生成 梯队数据.json。';
-      setSyncBar('idle','已连接 · 服务端暂无数据 —— 请运行「切换数据源.bat」，或把涨停池 CSV 放进 data/inbox');
+      setSyncBar('idle','已连接 · 云端暂无数据 —— 请到 GitHub Actions 手动 Run workflow 一次');
       syncCfg.lastInfo=''; saveSyncCfg();
-      if(!silent) alert('服务已经连上了，但还没有数据。\n\n'+hint+'\n\n最快的方式：\n  1) 双击文件夹里的「切换数据源.bat」→ 输入 1 回车（自动安装 akshare 并设为数据源）\n  2) 回到这个页面点「立即同步」\n\n也可以把行情软件导出的涨停池 CSV 放进 data/inbox，然后在向导里选 3。');
+      if(!silent) alert('云端数据文件暂时是空的。'+hint+' 处理：打开 GitHub 仓库 → Actions → 连板梯队 · 云端每日更新 → Run workflow 跑一次；网页内嵌的历史数据仍可正常查看，不会丢失。');
       return;
     }
     mergeSyncData(normalize({stocks:v.stocks}));
@@ -911,7 +913,7 @@ async function fetchSync(silent,manual){
     const info=(v.meta&&v.meta.records)?(v.meta.records+' 条 · '+v.meta.stocks+' 只'):(v.stocks.length+' 只');
     syncCfg.lastInfo=(v.meta&&v.meta.demo_mode?'演示数据 · ':'')+info;
     saveSyncCfg(); render(); renderSyncBar(); cloudBadge();
-    if(manual) alert('同步完成：'+syncCfg.lastInfo+(v.meta&&v.meta.demo_mode?'\n\n当前是内置演示数据。想换成真实行情，双击「切换数据源.bat」选 1。':''));
+    if(manual) alert('同步完成：'+syncCfg.lastInfo+(v.meta&&v.meta.demo_mode?' 注意：当前云端返回的是演示数据。':''));
   }catch(e){
     setSyncBar('err','云端暂不可达，已显示本机缓存：'+e.message); cloudBadge();
     if(!silent) alert('同步失败：'+e.message+'\n\n请确认同步服务已启动、地址正确；也可继续用「导入 JSON / CSV」。');
@@ -956,8 +958,8 @@ function mergeSyncData(incoming){
 function syncModal(){
   openModal('自动同步设置',`
     <input type="hidden" name="kind" value="sync">
-    <div class="frow"><label>同步地址</label><input name="url" value="${esc(syncCfg.url||DEFAULT_SYNC_URL)}" placeholder="http://127.0.0.1:8777">
-      <div class="hint">填同步服务地址（自动拼 /api/data），也可填一个返回 {stocks:[...]} 的完整 JSON 地址：放到 NAS、对象存储或静态托管上，任何设备打开都能读到最新数据。</div></div>
+    <div class="frow"><label>云端数据地址</label><input name="url" value="${esc(syncCfg.url||DEFAULT_SYNC_URL)}" placeholder="./手机版数据.json">
+      <div class="hint">保持默认的 <b>./手机版数据.json</b> 即可。这个文件由 GitHub Actions 每交易日自动更新，页面打开 / 下拉刷新时会读取它。</div></div>
     <div class="frow"><label>打开页面时自动同步</label><select name="auto">
       <option value="1" ${syncCfg.auto?'selected':''}>开启（推荐）</option>
       <option value="0" ${!syncCfg.auto?'selected':''}>关闭，只手动点「立即同步」</option></select></div>
@@ -965,9 +967,10 @@ function syncModal(){
       <option value="merge" ${syncCfg.mode==='merge'?'selected':''}>合并（保留我手工增改的记录，推荐）</option>
       <option value="replace" ${syncCfg.mode==='replace'?'selected':''}>覆盖（完全用服务端数据替换）</option></select>
       <div class="hint">合并按「股票 + 日期 + 板数」去重，手工加的记录不会丢，同梯队名单会自动重新对齐。</div></div>
-    <div class="frow"><label>数据源在哪切换？</label>
-      <div class="hint">本弹窗只管「页面从哪里读数据」。要换服务端的数据源（akshare / Tushare / 本地 CSV / URL），请双击文件夹里的 <b>切换数据源.bat</b>，选好后回到这里点「立即同步」即可，不用重启服务窗口。</div>
-      <div class="hint">也可直接编辑 config.json 的 "source"：auto / akshare / tushare / url / folder / demo。</div></div>
+    <div class="frow"><label>数据怎么更新？</label>
+      <div class="hint">由仓库里的 <b>update_data.py</b> + <b>.github/workflows/daily.yml</b> 在云端定时运行，每交易日 6 次（收盘定版 16:35）。不需要电脑、不需要 bat、不需要改任何配置文件。</div>
+      <div class="hint">同步方式建议保持<b>覆盖</b>：以云端为唯一真相，云端删掉的记录本机也会跟着删。选「合并」时本机缓存只增不减，历史修正不会生效。</div>
+      <div class="hint">断网也能看：网页内嵌了生成时的全量历史数据，状态条会显示「离线快照」。</div></div>
   `,`<div class="mfoot"><button type="button" class="btn ghost" data-act="sync-test">测试连接</button>
       <button type="button" class="btn ghost" data-act="close-modal">取消</button>
       <button type="submit" class="btn primary">保存并同步</button></div>`);
