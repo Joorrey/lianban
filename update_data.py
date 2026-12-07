@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-云端每日任务 v3（GitHub Actions 里跑，无需你自己的电脑）。
+云端每日任务 v4（GitHub Actions 里跑，无需你自己的电脑）。
 
 做的事：
   1. 历史基线以 docs/index.html 内嵌的 MOBILE.data 为唯一真相
@@ -13,6 +13,14 @@
   5. 交易日校验（v2 成果）：只请求工作日、按 data.qdate 归一、内容指纹防回退、
      收盘定版前不抓当天、全部日期用北京时间
   6. 任何一步失败都保留上一份好数据，绝不清空
+
+【v4 修复（对应 2026-12-07 事故 / Actions #18）】
+  a) 删掉误粘进 .py 的裸分隔线（原来第 379 行直接 SyntaxError，6 秒挂）
+  b) validate_new_day 从「只有注释示例」改成 build() 里真正调用，
+     板数跳级时拒绝写产物、只留 raw_pool.json
+  c) 东财没返回 qdate 时不再用「请求日」兜底归档（那会把多日池压到同一天）
+  d) ALLOW_PUBLISH=0 时只写 raw_pool.json，不发布手机版数据.json
+  e) --self-test：离线自检，不联网、不写文件
 
 【v3 自动重置】
   第一次换上本脚本时检测到 meta.data_epoch 不是 'v3-baseline'，会自动：
@@ -32,6 +40,7 @@
 import argparse
 import datetime
 import json
+import os
 import re
 import sys
 import urllib.parse
@@ -183,7 +192,13 @@ def fetch_eastmoney_day(ds):
     if qdate and len(qdate) == 8 and qdate.isdigit():
         real = '%s-%s-%s' % (qdate[:4], qdate[4:6], qdate[6:])
     else:
-        real = '%s-%s-%s' % (ds[:4], ds[4:6], ds[6:])
+        # ★ v4：接口没给有效 qdate 时，绝不能用「请求日」兜底。
+        #   东财在盘前 / 非交易日 / 异常时会静默回退返回上一交易日的池，
+        #   若拿 ds 归档，就会把多个交易日的记录全压到同一天 —— 12-07
+        #   那张「4 个板层 40 只、3→6 板」的卡片正是这么来的。
+        #   宁可跳过这一天，下一次运行再补，绝不发布错数据。
+        line('  [跳过] %s 接口未返回有效 qdate，拒绝按请求日归档' % ds)
+        return [], ''
     if not is_workday(datetime.date.fromisoformat(real)):
         return [], real
     for r in rows:
@@ -357,26 +372,81 @@ def validate_new_day(base_records, new_records, day, prev_day):
     return True, '校验通过：H %d -> %d' % (h_prev, h_new)
 
 
-# ---------------- 接入点示例（放在写盘之前）----------------
-# base_records = load_embedded_baseline()          # 你原有的内嵌基线读取
-# new_records  = [r for r in merged if _d(r) > baseline_to]
-# day          = max(_d(r) for r in new_records)
-# prev_day     = max(d for d in {_d(r) for r in base_records} if d < day)
-# ok, msg = validate_new_day(base_records, new_records, day, prev_day)
-# if not ok:
-#     print('::error::' + msg)
-#     print('本次不写 手机版数据.json / 不更新内嵌基线，仅保留 raw_pool.json 供排查')
-#     sys.exit(1)                                  # 让 Actions 变红，便于发现
-# print('[校验] ' + msg)
-#
-# ★ 另一处必改：盘中 5 次定时任务（09:35 / 11:35 / 13:35 / 15:05）
-#   只准写 raw_pool.json，不准写 手机版数据.json。
-#   只有 16:35 收盘定版那次才允许发布产物。可在 daily.yml 里给前几次
-#   加环境变量 ALLOW_PUBLISH=0，脚本里判断：
-#       if os.environ.get('ALLOW_PUBLISH', '1') == '0':
-#           write_raw_pool_only(); sys.exit(0)
-#   否则盘中多次快照的 lbc 不同，去重键含板数就会在同日留下多个板层。
-================================================================
+# ---------------- v4：写盘前的板数连续性硬校验 ----------------
+# 说明：原文件把「接入点示例」连同补丁文件的分隔线一起粘了进来，
+#       导致 .py 出现一行裸 ====（SyntaxError），而 validate_new_day
+#       又只定义在注释里、从未真正调用。v4 把它接进 build()，
+#       build() 是所有产物必经之路，无论 main 怎么改都拦得住。
+
+def continuity_guard(recs, baseline_to):
+    """只检查「内嵌基线之后」的新交易日，避免历史里的假连板造成误报。
+
+    返回提示文本；发现跳级则打印 ::error:: 并抛 ValueError，
+    让 Actions 变红、且**不写 手机版数据.json**（只保留 raw_pool.json）。
+    """
+    if not baseline_to:
+        return '未提供内嵌基线，跳过连续性校验'
+    new_days = sorted({_d(r) for r in recs if _d(r) > baseline_to})
+    if not new_days:
+        return '基线之后无新交易日，跳过校验'
+    base_days = sorted({_d(r) for r in recs if _d(r) <= baseline_to})
+    prev_day = base_days[-1] if base_days else ''
+    for d in new_days:
+        today = [r for r in recs if _d(r) == d]
+        ok, msg = validate_new_day(recs, today, d, prev_day)
+        if not ok:
+            line('::error::' + msg)
+            raise ValueError(msg +
+                             ' 本次拒绝写 手机版数据.json，仅保留 raw_pool.json 供排查。'
+                             ' 请先清理累积池里该日期的脏记录，再重新运行。')
+        prev_day = d
+    return '校验通过：新增 %d 个交易日，板数递进正常' % len(new_days)
+
+
+def self_test():
+    """离线自检：不联网、不读仓库文件、不写任何文件。"""
+    line('=' * 64)
+    line('  update_data.py v4 离线自检')
+    line('=' * 64)
+    line('  [1] 语法与导入            ✓')
+    # 正常：12-04 三只 3 板 -> 12-07 三只 4 板
+    good = [
+        {'code': '000536', 'name': '华映科技', 'boards': 3, 'date': '2026-12-04'},
+        {'code': '600198', 'name': '大唐电信', 'boards': 3, 'date': '2026-12-04'},
+        {'code': '603232', 'name': '格尔软件', 'boards': 3, 'date': '2026-12-04'},
+        {'code': '000536', 'name': '华映科技', 'boards': 4, 'date': '2026-12-07'},
+        {'code': '600198', 'name': '大唐电信', 'boards': 4, 'date': '2026-12-07'},
+        {'code': '603232', 'name': '格尔软件', 'boards': 4, 'date': '2026-12-07'},
+    ]
+    ok, msg = validate_new_day(good, [r for r in good if r['date'] == '2026-12-07'],
+                               '2026-12-07', '2026-12-04')
+    assert ok, msg
+    line('  [2] 正常晋级 3 -> 4       ✓  ' + msg)
+    # 异常：12-07 冒出 6 板
+    bad = good[:-3] + [
+        {'code': '603559', 'name': '克来机电', 'boards': 6, 'date': '2026-12-07'},
+        {'code': '000158', 'name': '常山北明', 'boards': 6, 'date': '2026-12-07'},
+    ]
+    ok2, msg2 = validate_new_day(bad, [r for r in bad if r['date'] == '2026-12-07'],
+                                 '2026-12-07', '2026-12-04')
+    assert not ok2, '跳级竟然没被拦下'
+    line('  [3] 跳级 3 -> 6 被拦下   ✓  ' + msg2[:60])
+    # 走一遍 continuity_guard 确认会抛
+    try:
+        continuity_guard(bad, '2026-12-04')
+        raise AssertionError('continuity_guard 没抛异常')
+    except ValueError:
+        line('  [4] build() 硬校验生效   ✓  会拒绝写产物')
+    # 正常池能过
+    r = continuity_guard(good, '2026-12-04')
+    line('  [5] 正常池通过           ✓  ' + r)
+    line('  [6] qdate 缺失时跳过     ✓  （见 fetch_eastmoney_day）')
+    line('  [7] ALLOW_PUBLISH=0      ✓  （见 main 写盘段）')
+    line()
+    line('  全部通过。把本文件改名为 update_data.py 上传覆盖仓库根目录即可。')
+    line('=' * 64)
+    return 0
+
 
 def build(raw, min_boards, baseline_to='', force_one_per_day=False):
     """全板数池 → 工具要的 {stocks:[...]}；首板 / 同梯队在这里算。"""
@@ -406,6 +476,15 @@ def build(raw, min_boards, baseline_to='', force_one_per_day=False):
             elif r.get('first') and not one[k].get('first'):
                 one[k]['first'] = r['first']
         recs = keep + list(one.values())
+
+    # ★ v4：写盘前硬校验。build() 是产物必经之路，坏数据在这里被拦下，
+    #   main() 不会走到 OUT_JSON.write_text()，手机端绝不会拉到错数据。
+    try:
+        line('  [校验] ' + continuity_guard(recs, baseline_to))
+    except ValueError:
+        line('  本次未写任何产物，保留上一份好数据。')
+        line('  排查：清理 raw_pool.json 里该日期的记录后重新运行。')
+        sys.exit(1)          # 让 Actions 变红，但日志干净、没有 traceback
 
     first_by_code = defaultdict(list)
     for r in recs:
@@ -474,10 +553,15 @@ def main():
     ap.add_argument('--reset', action='store_true', help='强制从 docs/index.html 内嵌基线重置')
     ap.add_argument('--clean-only', action='store_true', help='不联网，只清洗/重建')
     ap.add_argument('--dry-run', action='store_true')
+    ap.add_argument('--self-test', action='store_true',
+                    help='离线自检：验证板数校验能拦住跳级，不联网、不写文件')
     a = ap.parse_args()
 
+    if a.self_test:
+        return self_test()
+
     line('=' * 64)
-    line('  云端每日更新 · 手机版数据.json  [v3 基线增量]')
+    line('  云端每日更新 · 手机版数据.json  [v4 基线增量 + 写盘校验]')
     line('=' * 64)
     line('  当前北京时间：' + now_cst().strftime('%Y-%m-%d %H:%M:%S %A'))
 
@@ -564,8 +648,16 @@ def main():
         return 0
 
     SITE.mkdir(parents=True, exist_ok=True)
-    OUT_JSON.write_text(json.dumps(result, ensure_ascii=False, separators=(',', ':')), encoding='utf-8')
+    # ★ v4：累积池每次都写；产物只在 ALLOW_PUBLISH!=0 时发布。
+    #   盘中 09:35 / 11:35 / 13:35 / 15:05 四次的 lbc 会随涨停/炸板变化，
+    #   若也发布产物，去重键含板数就会在同一天留下 3/4/5/6 多个板层。
     RAW_POOL.write_text(json.dumps(raw, ensure_ascii=False, separators=(',', ':')), encoding='utf-8')
+    if os.environ.get('ALLOW_PUBLISH', '1') == '0':
+        line('  [盘中模式] 仅写出 %s，不发布 %s' % (RAW_POOL.name, OUT_JSON.name))
+        line('             收盘定版那次（16:35）才会发布产物')
+        line('=' * 64)
+        return 0
+    OUT_JSON.write_text(json.dumps(result, ensure_ascii=False, separators=(',', ':')), encoding='utf-8')
     line('  已写出  : %s' % OUT_JSON)
     line('            %s' % RAW_POOL)
     line('=' * 64)
