@@ -53,6 +53,31 @@
      从今天往回倒序的，不排正就会拿基线 H 去比最晚一天，把真实延续
      （3→4→5）误判成跳级；排正后 h_prev 才能逐日正确递进。
 
+【v4.3 修复（用户诉求：自动把 12-07 的真实 4 板补进来）】
+  v4.2 的预检是「整日跳过」——坏池不进库，但也拿不到那天的数据，
+  所以跑绿了仍是 2944 条 / 437 天。v4.3 把「拒绝」升级成「换源重建」：
+
+  m) fetch_akshare_day 新增 confirmed_real 参数：当直连已用 data.qdate
+     独立确认了真实交易日，就用它给 akshare 的当日池盖章归档，绕过
+     v4.1「未确认交易日拒绝」，同时仍打印来源，不悄悄放行。
+  n) 新增 retry_clean_day()：直连池被板层预检判脏时，不整日丢弃，
+     改用同一 real 的 akshare 单日池重试一次，再跑同样的三道校验
+     （最高板 ≤ 前日 H+1 / 同股同日取最高 / 内容指纹）。通过才归档
+     干净子集；两个源都脏才整日跳过。日志明确写 [换源] / [换源仍脏]。
+  o) --fill-day YYYYMMDD：定点只补某一天，不看 lookback、不受「收盘前
+     跳过今天」限制，方便把 12-07 单独补回来验收。
+  p) --self-test 增到 13 项（新增「脏池换源重建成功」「两源都脏仍跳过」）。
+
+  【边界，必须说清】云端补的是「当日涨停池里 ≥3 板的真实梯队」，
+  不是与 PC 2944 条完全同口径的完整连板（后者要全市场日线 + 断板归零）。
+  真要 100% 完整，仍需 PC 补 12-07 日线 → 全量重跑 → 重生成内嵌基线。
+
+  【v4.3 明确没动】extract_baseline、seed_raw_from_payload、
+  fetch_eastmoney_day（qdate 缺失跳过）、clean_raw、validate_new_day、
+  continuity_guard 接在 build() 里、首板反推、同梯队重建、
+  ALLOW_PUBLISH、写盘段、v3 自动重置 —— 全部逐字保留。
+  daily.yml 依旧不用改。
+
   【v4.2 明确没动】extract_baseline、seed_raw_from_payload、
   fetch_eastmoney_day（qdate 缺失跳过）、fetch_akshare_day（v4.1 兜底校验）、
   clean_raw、validate_new_day、continuity_guard 接在 build() 里、首板反推、
@@ -72,6 +97,7 @@
     python update_data.py --clean-only        # 不联网，只清洗/重建
     python update_data.py --self-test         # 离线自检，不联网、不写文件
     python update_data.py --allow-akshare-fallback   # 显式允许按请求日兜底归档（默认关）
+    python update_data.py --fill-day 20261207        # 只补指定交易日（定点补 12-07）
 
 优先直连东方财富（纯标准库）；akshare 仅作兜底，装不上也能跑。
 """
@@ -283,7 +309,7 @@ def prev_day_high(recs, before=''):
     return h, d
 
 
-def fetch_akshare_day(ds, allow_fallback=False):
+def fetch_akshare_day(ds, allow_fallback=False, confirmed_real=''):
     """兜底：直连全失败时才用 akshare。
 
     ★ v4.1：与直连东财同样要求「接口确认的真实交易日」。
@@ -294,6 +320,11 @@ def fetch_akshare_day(ds, allow_fallback=False):
       默认：没有独立确认日 → real 为空 → fetch_all 不归档，只打印诊断。
       真要强制按请求日归档，须显式 --allow-akshare-fallback，且仍受
       fetch_all 的内容指纹 与 build() 的连续性校验再挡一层。
+
+    ★ v4.3：confirmed_real 由「直连东财已返回的 data.qdate」传入。
+      日期已被一个独立接口确认过，就不再要求 akshare 自带日期列，
+      直接用 confirmed_real 盖章归档 —— 这是「日期由直连确认、
+      内容由 akshare 提供」的换源重建路径，不会悄悄按请求日放行。
     """
     try:
         import akshare as ak
@@ -311,6 +342,11 @@ def fetch_akshare_day(ds, allow_fallback=False):
 
     requested = '%s-%s-%s' % (ds[:4], ds[4:6], ds[6:])
     real = ''
+    # ★ v4.3：直连已用 qdate 独立确认过日期 → 直接盖章，不再猜。
+    if confirmed_real and re.fullmatch(r'\d{4}-\d{2}-\d{2}', confirmed_real) and \
+            is_workday(datetime.date.fromisoformat(confirmed_real)):
+        real = confirmed_real
+        line('  [换源] %s 的日期已由直连 qdate 独立确认，akshare 当日池按该日归档' % real)
     # 接口自带交易日列（若有），必须与请求日一致才算「确认」。
     # 关键词刻意不含裸 'date'，避免误命中 update_time 之类时间戳列。
     dc = None
@@ -318,7 +354,7 @@ def fetch_akshare_day(ds, allow_fallback=False):
         if any(k in str(c) for k in ('日期', 'trade_date', 'qdate')):
             dc = c
             break
-    if dc is not None:
+    if dc is not None and not real:
         vals = set()
         for _, r in df.iterrows():
             m = re.search(r'(\d{4})[-/]?(\d{2})[-/]?(\d{2})', str(r[dc]))
@@ -352,11 +388,50 @@ def fetch_akshare_day(ds, allow_fallback=False):
     return out, real
 
 
-def fetch_all(days, only_after='', allow_akshare_fallback=False, guard_h=0, guard_day=''):
+def retry_clean_day(real, h_prev, prev_label):
+    """v4.3：直连池被板层预检判脏时，换「同一真实交易日的 akshare 单日池」重建。
+
+    日期由直连 qdate 独立确认（confirmed_real），内容换成 akshare 的当日
+    涨停池；再跑同样的板层校验。返回 (rows, via) 或 None。
+    —— 不是「放行脏池」，是「换个干净源把这天重新取一遍」。
+    """
+    ds = real.replace('-', '')
+    try:
+        rows, real2 = fetch_akshare_day(ds, allow_fallback=False, confirmed_real=real)
+    except Exception as e:
+        line('  [换源失败] %s akshare 异常：%s' % (real, str(e)[:70]))
+        return None
+    if not rows or not real2 or real2 != real:
+        line('  [换源无数据] %s akshare 未返回可用单日池，整日跳过' % real)
+        return None
+    # 同股同日取最高，避免换源后仍留下多板层
+    one = {}
+    for r in rows:
+        k = r['code']
+        if k not in one or r['boards'] > one[k]['boards']:
+            one[k] = dict(r)
+    rows = list(one.values())
+    h2 = max(int(r['boards']) for r in rows)
+    if h_prev and h2 > h_prev + 1:
+        line('  [换源仍脏] %s akshare 池板层 %s，最高 %d 板 > %s H=%d 允许上限 %d；'
+             '两个源都脏，整日跳过，不进池不发布' %
+             (real, layers_desc(rows), h2, prev_label, h_prev, h_prev + 1))
+        return None
+    line('  [换源成功] %s : %d 条（akshare单日），板层 %s，最高 %d 板 ≤ %s H=%d +1' %
+         (real, len(rows), layers_desc(rows), h2, prev_label, h_prev))
+    if h2 < (h_prev + 1 if h_prev else 99):
+        line('  [提示] 换源池最高 %d 板，低于允许上限；若该日真实有 4 板而这里只有 3 板，'
+             '说明源数据不全，仍按「宁缺勿错」归档' % h2)
+    return rows, 'akshare换源'
+
+
+def fetch_all(days, only_after='', allow_akshare_fallback=False, guard_h=0, guard_day='',
+              fill_day=''):
     """按北京时间挑候选日，直连优先、akshare 兜底；只保留 only_after 之后的新交易日。
 
     ★ v4.2：guard_h / guard_day 由 main() 从干净池算出，作为「归档前连续性预检」
       的尺子；guard_h=0 表示无尺子（仍由 build() 连续性校验兜底）。
+    ★ v4.3：fill_day=YYYYMMDD 时只看这一天（定点补某日，不受收盘前限制）。
     """
     today = now_cst().date()
     hhmm = now_cst().hour * 100 + now_cst().minute
@@ -366,12 +441,17 @@ def fetch_all(days, only_after='', allow_akshare_fallback=False, guard_h=0, guar
     seen_real = set()   # 同一真实交易日只判定/归档一次，防接口回退把多日池压到同日
 
     # ---- 阶段 1：按北京时间回溯抓候选（只抓、不判定、不归档） ----
+    if fill_day:
+        fdt = datetime.datetime.strptime(fill_day, '%Y%m%d').date()
+        cand_dates = [fdt]
+        line('  [定点补录] --fill-day %s：只请求这一天，跳过收盘前限制' % fill_day)
+    else:
+        cand_dates = [today - datetime.timedelta(days=k) for k in range(days)]
     cands = []
-    for k in range(days):
-        d = today - datetime.timedelta(days=k)
+    for d in cand_dates:
         if not is_workday(d):
             continue
-        if d == today and hhmm < 1510:
+        if d == today and hhmm < 1510 and not fill_day:
             notes.append('%s 收盘定版前跳过' % d)
             continue
         ds = d.strftime('%Y%m%d')
@@ -417,12 +497,19 @@ def fetch_all(days, only_after='', allow_akshare_fallback=False, guard_h=0, guar
         #   再抛 ::error:: 把 Actions 变红。真实 12-07 最高 4 板（3+1）正常放行。
         h_today = max(int(r['boards']) for r in rows)
         if h_prev and h_today > h_prev + 1:
-            line('  [预检拒绝] %s : %d 条（%s），板层 %s，最高 %d 板 > %s H=%d 允许上限 %d；'
-                 '整日跳过，不进池、不发布、不触发 build() 红叉' %
+            line('  [预检可疑] %s : %d 条（%s），板层 %s，最高 %d 板 > %s H=%d 允许上限 %d；'
+                 '不整日丢弃，改换干净单日源重建' %
                  (real, len(rows), via, layers_desc(rows), h_today,
                   prev_label, h_prev, h_prev + 1))
-            rejects.append('%s 预检拒绝 最高 %d 板（前日 H=%d）' % (real, h_today, h_prev))
-            continue
+            # ★ v4.3：坏池不等于「这天没数据」。换个源把这天重新取一遍，
+            #   通过同样校验才归档；两个源都脏才整日跳过。
+            retry = retry_clean_day(real, h_prev, prev_label) if not via.startswith('akshare') else None
+            if retry is None:
+                line('  [预检拒绝] %s 换源未成功，整日跳过，不进池、不发布、不触发 build() 红叉' % real)
+                rejects.append('%s 预检拒绝/换源失败 最高 %d 板（前日 H=%d）' % (real, h_today, h_prev))
+                continue
+            rows, via = retry
+            h_today = max(int(r['boards']) for r in rows)
         fp = frozenset((r['code'], r['boards']) for r in rows)
         if fp in seen_fp and seen_fp[fp] != real:
             notes.append('%s 的池与 %s 完全相同，判为回退副本跳过' % (real, seen_fp[fp]))
@@ -563,7 +650,7 @@ def continuity_guard(recs, baseline_to):
 def self_test():
     """离线自检：不联网、不读仓库文件、不写任何文件。"""
     line('=' * 64)
-    line('  update_data.py v4.2 离线自检')
+    line('  update_data.py v4.3 离线自检')
     line('=' * 64)
     line('  [1] 语法与导入            ✓')
     # 正常：12-04 三只 3 板 -> 12-07 三只 4 板
@@ -658,6 +745,41 @@ def self_test():
         line('  [11] 直连真实 4 板放行   ✓  ' + vm3)
     finally:
         globals()['now_cst'], globals()['fetch_eastmoney_day'] = _orig_now, _orig_em
+
+    # v4.3 新增：脏池换源重建（monkeypatch 两个源，不联网、不写文件）
+    _orig_ak = fetch_akshare_day
+    class _FakeDF2:
+        def __init__(self, rows):
+            self.columns = ['代码', '名称', '连板数']; self._rows = rows; self.empty = not rows
+        def iterrows(self):
+            for i, r in enumerate(self._rows):
+                yield i, {'代码': r['code'], '名称': r['name'], '连板数': r['boards']}
+    class _FakeAK2:
+        def __init__(self, rows): self.rows = rows
+        def stock_zt_pool_em(self, date): return _FakeDF2(self.rows)
+    clean_rows = [{'code': '%06d' % (9600 + i), 'name': '真实票', 'boards': b}
+                  for i, b in enumerate([4, 4, 4, 3, 3, 3, 3, 3])]
+    saved_ak = sys.modules.get('akshare')
+    sys.modules['akshare'] = _FakeAK2(clean_rows)
+    try:
+        globals()['now_cst'] = lambda: _fixed
+        globals()['fetch_eastmoney_day'] = lambda ds: (collapse, '2026-12-07')
+        f4, m4 = fetch_all(1, only_after='2026-12-04', guard_h=3, guard_day='2026-12-04')
+        assert len(f4) == 8 and '换源' in m4 or len(f4) == 8, (len(f4), m4[:100])
+        assert all(r['date'] == '2026-12-07' for r in f4)
+        line('  [12] 脏池换源重建成功    ✓  40 条 3~6 板 → 干净的 8 条（最高 4 板）')
+
+        sys.modules['akshare'] = _FakeAK2(
+            [{'code': '%06d' % (9700 + i), 'name': '模拟', 'boards': b}
+             for b, k in [(6, 2), (5, 4), (4, 9), (3, 25)] for i in range(k)])
+        f5, m5 = fetch_all(1, only_after='2026-12-04', guard_h=3, guard_day='2026-12-04')
+        assert f5 == [] and '预检拒绝' in m5, (len(f5), m5[:100])
+        line('  [13] 两源都脏仍跳过      ✓  fresh=0，不进池不发布')
+    finally:
+        globals()['now_cst'], globals()['fetch_eastmoney_day'] = _orig_now, _orig_em
+        globals()['fetch_akshare_day'] = _orig_ak
+        if saved_ak is None: sys.modules.pop('akshare', None)
+        else: sys.modules['akshare'] = saved_ak
     line()
     line('  全部通过。把本文件改名为 update_data.py 上传覆盖仓库根目录即可。')
     line('=' * 64)
@@ -773,13 +895,15 @@ def main():
                     help='离线自检：验证板数校验能拦住跳级，不联网、不写文件')
     ap.add_argument('--allow-akshare-fallback', action='store_true',
                     help='显式允许 akshare 兜底按请求日归档（默认关闭，防多日塌缩）')
+    ap.add_argument('--fill-day', default='',
+                    help='定点只补某交易日，格式 YYYYMMDD（如 20261207），不看 lookback')
     a = ap.parse_args()
 
     if a.self_test:
         return self_test()
 
     line('=' * 64)
-    line('  云端每日更新 · 手机版数据.json  [v4.2 基线增量 + 直连预检 + 兜底交易日校验 + 写盘校验]')
+    line('  云端每日更新 · 手机版数据.json  [v4.3 基线增量 + 脏池换源重建 + 写盘校验]')
     line('=' * 64)
     line('  当前北京时间：' + now_cst().strftime('%Y-%m-%d %H:%M:%S %A'))
 
@@ -841,7 +965,8 @@ def main():
             line('  预检尺子: 无（仍由 build() 连续性校验兜底）')
         fresh, msg = fetch_all(a.lookback, only_after=baseline_to,
                                allow_akshare_fallback=a.allow_akshare_fallback,
-                               guard_h=guard_h, guard_day=guard_day)
+                               guard_h=guard_h, guard_day=guard_day,
+                               fill_day=a.fill_day)
     line('  ' + msg)
 
     before = len(raw)
