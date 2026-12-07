@@ -32,6 +32,33 @@
   g) 抓取日志逐日打印「抓到 N 条 / 板层分布 / 最高几板」，一眼判 A/B：
      真实 12-07 最高 4 板 → 3→4 会通过；若出现 5、6 板即为塌缩，不该放行。
 
+【v4.2 修复（对应仓库体检 / Actions #22 仍红叉）】
+  v4.1 只堵了「akshare 兜底拿不到确认交易日却按请求日归档」；但 #22 的
+  annotation 仍是「12-07 出现 6 板」，说明坏池更可能从【东财直连】进来：
+  qdate 有效、池子里却带着 5/6 板（区间口径 / 回退副本 / lbc 语义问题），
+  fetch_all 先归档进 raw_pool，build() 的 continuity_guard 再拦下 → 红叉。
+
+  h) fetch_all 增加「归档前连续性预检」：与 validate_new_day 同一条铁律
+     （全市场当日最高板 <= 前一交易日 H + 1），但提前到进池之前执行。
+     某天最高板超上限 → 整日跳过、不写 raw_pool、不发布、不触发 build()
+     红叉，只打印 [预检拒绝] + 板层分布。h_prev 随成功归档逐日递进。
+  i) main() 从当前干净池自动算出「前一交易日 H」当尺子（prev_day_high），
+     无需新命令行参数、无需改 daily.yml。没有基线时预检自动让位，
+     仍由 build() 的连续性校验兜底，双保险。
+  j) --self-test 增到 11 项：直连塌缩池被预检拒绝 / 直连真实 4 板放行。
+  k) fetch_all 增加「真实交易日去重」：东财对回溯窗口里多个 ds 静默回退
+     返回同一个 qdate 时，同一 real 只判定一次，防止不同历史池被反复压到
+     同一天（这是 12-07 塌缩的另一条路径），同时让日志不再重复刷屏。
+  l) fetch_all 改两阶段：先抓候选、再按真实交易日【升序】判定归档。抓取是
+     从今天往回倒序的，不排正就会拿基线 H 去比最晚一天，把真实延续
+     （3→4→5）误判成跳级；排正后 h_prev 才能逐日正确递进。
+
+  【v4.2 明确没动】extract_baseline、seed_raw_from_payload、
+  fetch_eastmoney_day（qdate 缺失跳过）、fetch_akshare_day（v4.1 兜底校验）、
+  clean_raw、validate_new_day、continuity_guard 接在 build() 里、首板反推、
+  同梯队重建、ALLOW_PUBLISH、写盘段、v3 自动重置 —— 全部逐字保留。
+  daily.yml 依旧不用改。
+
 【v3 自动重置】
   第一次换上本脚本时检测到 meta.data_epoch 不是 'v3-baseline'，会自动：
     从 docs/index.html 内嵌基线恢复 → 清掉 v2 混入的 58 条 → 只保留之后的新交易日
@@ -239,6 +266,23 @@ def layers_desc(rows):
     return '{' + ', '.join('%d:%d' % (b, c[b]) for b in sorted(c, reverse=True)) + '}'
 
 
+def prev_day_high(recs, before=''):
+    """给 fetch_all 当预检尺子：返回 (最后一个交易日, 该日最高板数)。
+
+    before 一般传内嵌基线日期上界，只统计「<= 基线」的日子，避免把
+    池里残留的新交易日坏记录当成尺子。无记录返回 ('', 0)。
+    """
+    days = sorted({str(r.get('date') or '')[:10] for r in recs
+                   if str(r.get('date') or '')[:10]
+                   and (not before or str(r.get('date') or '')[:10] <= before)})
+    if not days:
+        return 0, ''
+    d = days[-1]
+    h = max((int(r.get('boards') or 0) for r in recs
+             if str(r.get('date') or '')[:10] == d), default=0)
+    return h, d
+
+
 def fetch_akshare_day(ds, allow_fallback=False):
     """兜底：直连全失败时才用 akshare。
 
@@ -308,12 +352,21 @@ def fetch_akshare_day(ds, allow_fallback=False):
     return out, real
 
 
-def fetch_all(days, only_after='', allow_akshare_fallback=False):
-    """按北京时间挑候选日，直连优先、akshare 兜底；只保留 only_after 之后的新交易日。"""
+def fetch_all(days, only_after='', allow_akshare_fallback=False, guard_h=0, guard_day=''):
+    """按北京时间挑候选日，直连优先、akshare 兜底；只保留 only_after 之后的新交易日。
+
+    ★ v4.2：guard_h / guard_day 由 main() 从干净池算出，作为「归档前连续性预检」
+      的尺子；guard_h=0 表示无尺子（仍由 build() 连续性校验兜底）。
+    """
     today = now_cst().date()
     hhmm = now_cst().hour * 100 + now_cst().minute
     out, got, notes, seen_fp = [], [], [], {}
+    rejects = []
+    h_prev, prev_label = guard_h, (guard_day or '基线')
+    seen_real = set()   # 同一真实交易日只判定/归档一次，防接口回退把多日池压到同日
 
+    # ---- 阶段 1：按北京时间回溯抓候选（只抓、不判定、不归档） ----
+    cands = []
     for k in range(days):
         d = today - datetime.timedelta(days=k)
         if not is_workday(d):
@@ -322,8 +375,7 @@ def fetch_all(days, only_after='', allow_akshare_fallback=False):
             notes.append('%s 收盘定版前跳过' % d)
             continue
         ds = d.strftime('%Y%m%d')
-        rows, real = [], ''
-        via = '直连'
+        rows, real, via = [], '', '直连'
         try:
             rows, real = fetch_eastmoney_day(ds)
         except Exception as e:
@@ -346,24 +398,50 @@ def fetch_all(days, only_after='', allow_akshare_fallback=False):
         if only_after and real <= only_after:
             notes.append('%s ≤ 基线 %s，属历史区间，跳过（防止两套口径混用）' % (real, only_after))
             continue
+        cands.append((real, rows, via))
+
+    # ---- 阶段 2：按【真实交易日升序】判定并归档 ----
+    #   抓取是从今天往回倒序的，必须先把日期排正，h_prev 才能正确地
+    #   「基线 → 第 1 个新交易日 → 第 2 个」逐日递进；否则回溯到多天新数据
+    #   时会拿基线 H 去比最晚一天，把真实延续（如 3→4→5）误判成跳级。
+    for real, rows, via in sorted(cands, key=lambda x: x[0]):
+        # ★ v4.2：同一个真实交易日只判定一次。东财对回溯窗口里多个 ds
+        #   静默回退返回同一个 qdate 时，旧版会把不同历史池反复标到同一天
+        #   —— 这是 12-07「4 个板层 40 只」塌缩的另一条路径。
+        if real in seen_real:
+            continue
+        seen_real.add(real)
+        # ★ v4.2：直连归档前的「板数连续性预检」（#22 红叉的根因修复）。
+        #   与 build() 的 validate_new_day 同一条铁律，但提前到进池之前：
+        #   带 5/6 板的塌缩池整日跳过，不写 raw_pool，也就不会让 build()
+        #   再抛 ::error:: 把 Actions 变红。真实 12-07 最高 4 板（3+1）正常放行。
+        h_today = max(int(r['boards']) for r in rows)
+        if h_prev and h_today > h_prev + 1:
+            line('  [预检拒绝] %s : %d 条（%s），板层 %s，最高 %d 板 > %s H=%d 允许上限 %d；'
+                 '整日跳过，不进池、不发布、不触发 build() 红叉' %
+                 (real, len(rows), via, layers_desc(rows), h_today,
+                  prev_label, h_prev, h_prev + 1))
+            rejects.append('%s 预检拒绝 最高 %d 板（前日 H=%d）' % (real, h_today, h_prev))
+            continue
         fp = frozenset((r['code'], r['boards']) for r in rows)
         if fp in seen_fp and seen_fp[fp] != real:
             notes.append('%s 的池与 %s 完全相同，判为回退副本跳过' % (real, seen_fp[fp]))
             continue
         seen_fp.setdefault(fp, real)
-        # ★ v4.1：归档时逐日打印。真实 12-07 应是「最高 4 板」；
-        #   若这里出现 5、6 板，就是历史池被压到同一天，不该放行。
-        line('  [归档] %s : %d 条（%s），板层 %s，最高 %d 板' %
-             (real, len(rows), via, layers_desc(rows),
-              max(int(r['boards']) for r in rows)))
+        # ★ v4.1/v4.2：归档时逐日打印，一眼确认「真实 4 板」还是「塌缩 6 板」。
+        line('  [归档] %s : %d 条（%s），板层 %s，最高 %d 板 ≤ %s H=%d +1，通过' %
+             (real, len(rows), via, layers_desc(rows), h_today,
+              prev_label, h_prev))
         out.extend(rows)
         got.append('%s(%d)' % (real, len(rows)))
+        # 归档成功后尺子递进，让后续交易日逐日校验
+        h_prev, prev_label = h_today, real
 
     msg = ('新增交易日：' + ', '.join(got)) if got else '暂无新交易日数据'
     if only_after:
         msg += '（只接受 > %s）' % only_after
-    if notes:
-        msg += '；跳过 ' + '; '.join(notes[:4])
+    if rejects or notes:
+        msg += '；跳过 ' + '; '.join((rejects + notes)[:4])
     return out, msg
 
 
@@ -485,7 +563,7 @@ def continuity_guard(recs, baseline_to):
 def self_test():
     """离线自检：不联网、不读仓库文件、不写任何文件。"""
     line('=' * 64)
-    line('  update_data.py v4.1 离线自检')
+    line('  update_data.py v4.2 离线自检')
     line('=' * 64)
     line('  [1] 语法与导入            ✓')
     # 正常：12-04 三只 3 板 -> 12-07 三只 4 板
@@ -553,6 +631,33 @@ def self_test():
     line('  [8] akshare 兜底拒绝归档  ✓  40 条 3~6 板未确认交易日，real 为空')
     assert layers_desc(out) == '{6:2, 5:4, 4:9, 3:25}', layers_desc(out)
     line('  [9] 板层分布日志          ✓  ' + layers_desc(out))
+
+    # v4.2 新增：直连归档前连续性预检（monkeypatch，不联网、不写文件）
+    _orig_now, _orig_em = now_cst, fetch_eastmoney_day
+    _fixed = datetime.datetime(2026, 12, 7, 16, 40, tzinfo=CST)
+    globals()['now_cst'] = lambda: _fixed
+    try:
+        collapse = [{'code': '%06d' % (9000 + i), 'name': '模拟', 'boards': b,
+                     'date': '2026-12-07', 'first': ''}
+                    for b, k in [(6, 2), (5, 4), (4, 9), (3, 25)] for i in range(k)]
+        globals()['fetch_eastmoney_day'] = lambda ds: (collapse, '2026-12-07')
+        f0, m0 = fetch_all(1, only_after='2026-12-04', guard_h=3, guard_day='2026-12-04')
+        assert f0 == [] and '预检拒绝' in m0, (len(f0), m0[:90])
+        line('  [10] 直连塌缩池预检拒绝  ✓  40 条 3~6 板整日跳过，fresh=0')
+
+        clean7 = [{'code': '%06d' % (9500 + i), 'name': '真实票', 'boards': b,
+                   'date': '2026-12-07', 'first': ''}
+                  for i, b in enumerate([4, 4, 4, 3, 3, 3, 3, 3])]
+        globals()['fetch_eastmoney_day'] = lambda ds: (clean7, '2026-12-07')
+        f1, m1 = fetch_all(1, only_after='2026-12-04', guard_h=3, guard_day='2026-12-04')
+        assert len(f1) == 8 and '2026-12-07(8)' in m1, (len(f1), m1[:90])
+        base7 = [{'code': 'b%d' % i, 'name': '基线', 'boards': 3, 'date': '2026-12-04'}
+                 for i in range(3)]
+        ok3, vm3 = validate_new_day(base7, f1, '2026-12-07', '2026-12-04')
+        assert ok3, vm3
+        line('  [11] 直连真实 4 板放行   ✓  ' + vm3)
+    finally:
+        globals()['now_cst'], globals()['fetch_eastmoney_day'] = _orig_now, _orig_em
     line()
     line('  全部通过。把本文件改名为 update_data.py 上传覆盖仓库根目录即可。')
     line('=' * 64)
@@ -658,7 +763,7 @@ def build(raw, min_boards, baseline_to='', force_one_per_day=False):
 
 
 def main():
-    ap = argparse.ArgumentParser(description='云端每日更新手机版数据 v4.1')
+    ap = argparse.ArgumentParser(description='云端每日更新手机版数据 v4.2')
     ap.add_argument('--lookback', type=int, default=6, help='回溯自然日数，默认 6')
     ap.add_argument('--min-boards', type=int, default=3, help='输出最低板数，默认 3')
     ap.add_argument('--reset', action='store_true', help='强制从 docs/index.html 内嵌基线重置')
@@ -674,7 +779,7 @@ def main():
         return self_test()
 
     line('=' * 64)
-    line('  云端每日更新 · 手机版数据.json  [v4.1 基线增量 + 兜底交易日校验 + 写盘校验]')
+    line('  云端每日更新 · 手机版数据.json  [v4.2 基线增量 + 直连预检 + 兜底交易日校验 + 写盘校验]')
     line('=' * 64)
     line('  当前北京时间：' + now_cst().strftime('%Y-%m-%d %H:%M:%S %A'))
 
@@ -726,8 +831,17 @@ def main():
     if a.clean_only:
         fresh, msg = [], '（离线清洗）'
     else:
+        # ★ v4.2：从当前干净池取「前一交易日最高板」当预检尺子。
+        #   放在进池之前判，坏池整日跳过，不再让 build() 红叉刷屏。
+        guard_h, guard_day = prev_day_high(raw, baseline_to)
+        if guard_h:
+            line('  预检尺子: %s 最高 %d 板，允许新交易日最高 ≤ %d 板' %
+                 (guard_day, guard_h, guard_h + 1))
+        else:
+            line('  预检尺子: 无（仍由 build() 连续性校验兜底）')
         fresh, msg = fetch_all(a.lookback, only_after=baseline_to,
-                               allow_akshare_fallback=a.allow_akshare_fallback)
+                               allow_akshare_fallback=a.allow_akshare_fallback,
+                               guard_h=guard_h, guard_day=guard_day)
     line('  ' + msg)
 
     before = len(raw)
