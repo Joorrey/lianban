@@ -291,6 +291,92 @@ def clean_raw(raw):
         good.append(r)
     return good, bad
 
+def _b(r):
+    """取一条记录的板数，兼容中英文字段名。"""
+    for k in ('板数', '连板数', 'boards', 'board', 'streak', 'lbc'):
+        v = r.get(k)
+        if v not in (None, ''):
+            try:
+                return int(float(str(v).strip().replace('板', '')))
+            except Exception:
+                pass
+    return 0
+
+
+def _d(r):
+    """取一条记录的完整日期，归一成 YYYY-MM-DD。"""
+    import re
+    for k in ('达成日期', '日期', 'date', 'trade_date', 'day'):
+        v = r.get(k)
+        if v in (None, ''):
+            continue
+        s = str(v).strip()
+        m = re.match(r'^(\d{4})-(\d{1,2})-(\d{1,2})', s)
+        if m:
+            return '%04d-%02d-%02d' % tuple(int(x) for x in m.groups())
+        m = re.match(r'^(\d{4})(\d{2})(\d{2})', s)
+        if m:
+            return '%s-%s-%s' % m.groups()
+    return ''
+
+
+def _c(r):
+    for k in ('股票代码', '代码', 'code', 'symbol'):
+        v = r.get(k)
+        if v not in (None, ''):
+            return str(v).strip()
+    return ''
+
+
+def validate_new_day(base_records, new_records, day, prev_day):
+    """新交易日写入产物前的硬校验。返回 (ok, msg)。
+
+    两条铁律（都不受「库里只有 >=3 板、缺 1/2 板」影响）：
+      1) 全市场当日最高板 <= 前一交易日最高板 + 1
+      2) 同一只股票当日板数 <= 它前一交易日板数 + 1
+    任何一条不满足，都说明日期塌缩 / lbc 口径不对 / 盘中快照重复写入，
+    必须拒绝写产物，只保留 raw_pool.json 供排查。
+    """
+    prev = [_b(r) for r in base_records if _d(r) == prev_day]
+    today = [_b(r) for r in new_records if _d(r) == day]
+    if not today:
+        return True, '当日无新增记录，跳过校验'
+    h_prev, h_new = max(prev or [0]), max(today)
+    if h_new > h_prev + 1:
+        return False, ('板数跳级：%s 最高 %d 板，%s 出现 %d 板，连板不可能跨级；'
+                       '通常是多个交易日记录被打到同一日期，或 lbc 是区间统计口径'
+                       % (prev_day, h_prev, day, h_new))
+    prev_by_code = {_c(r): _b(r) for r in base_records if _d(r) == prev_day}
+    for r in new_records:
+        if _d(r) != day:
+            continue
+        c, b = _c(r), _b(r)
+        if c in prev_by_code and b > prev_by_code[c] + 1:
+            return False, ('个股跳级：%s(%s) %s 为 %d 板，%s 变成 %d 板'
+                           % (prev_day, c, prev_by_code[c], day, b))
+    return True, '校验通过：H %d -> %d' % (h_prev, h_new)
+
+
+# ---------------- 接入点示例（放在写盘之前）----------------
+# base_records = load_embedded_baseline()          # 你原有的内嵌基线读取
+# new_records  = [r for r in merged if _d(r) > baseline_to]
+# day          = max(_d(r) for r in new_records)
+# prev_day     = max(d for d in {_d(r) for r in base_records} if d < day)
+# ok, msg = validate_new_day(base_records, new_records, day, prev_day)
+# if not ok:
+#     print('::error::' + msg)
+#     print('本次不写 手机版数据.json / 不更新内嵌基线，仅保留 raw_pool.json 供排查')
+#     sys.exit(1)                                  # 让 Actions 变红，便于发现
+# print('[校验] ' + msg)
+#
+# ★ 另一处必改：盘中 5 次定时任务（09:35 / 11:35 / 13:35 / 15:05）
+#   只准写 raw_pool.json，不准写 手机版数据.json。
+#   只有 16:35 收盘定版那次才允许发布产物。可在 daily.yml 里给前几次
+#   加环境变量 ALLOW_PUBLISH=0，脚本里判断：
+#       if os.environ.get('ALLOW_PUBLISH', '1') == '0':
+#           write_raw_pool_only(); sys.exit(0)
+#   否则盘中多次快照的 lbc 不同，去重键含板数就会在同日留下多个板层。
+================================================================
 
 def build(raw, min_boards, baseline_to='', force_one_per_day=False):
     """全板数池 → 工具要的 {stocks:[...]}；首板 / 同梯队在这里算。"""
